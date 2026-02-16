@@ -270,45 +270,62 @@ def _process_scan_direct(e57, scan_index, voxel_size):
 
 
 def _process_scan_chunked(e57, scan_index, voxel_size, chunk_size, report, update_fn):
-    data = e57.read_scan(scan_index, ignore_missing_fields=True)
-    fields = _get_scan_fields(data)
+    has_color = report.has_color
+    has_intensity = report.has_intensity
 
-    points = np.column_stack([
-        data["cartesianX"], data["cartesianY"], data["cartesianZ"],
-    ])
-    mask = ~np.isnan(points).any(axis=1) & ~(np.abs(points) < 1e-10).all(axis=1)
-    points = points[mask]
-
-    has_color = fields["has_color"]
-    has_intensity = fields["has_intensity"]
-
-    colors = None
+    # Determina i campi da leggere
+    fields = ["cartesianX", "cartesianY", "cartesianZ"]
     if has_color:
-        colors = np.column_stack([
-            data["colorRed"], data["colorGreen"], data["colorBlue"],
-        ])[mask]
-        if colors.max() > 1.0:
-            colors = colors / 255.0
+        fields.extend(["colorRed", "colorGreen", "colorBlue"])
+    if has_intensity:
+        fields.append("intensity")
 
-    intensity = data["intensity"][mask] if has_intensity else None
-    del data
-
-    n_total = len(points)
-    n_chunks = (n_total + chunk_size - 1) // chunk_size
+    # Crea buffer di dimensione chunk_size (non point_count)
+    header = e57.get_header(scan_index)
+    buffers = e57.make_buffers(fields, chunk_size)
+    reader = header.points.reader(buffers)
 
     chunk_points, chunk_colors, chunk_intensity = [], [], []
+    n_total = 0
+    chunk_idx = 0
 
-    for c in range(n_chunks):
-        start = c * chunk_size
-        end = min(start + chunk_size, n_total)
-        update_fn(f"  Chunk {c + 1}/{n_chunks} [{start:,}:{end:,}]...")
+    while True:
+        n_read = reader.read()
+        if n_read == 0:
+            break
+
+        chunk_idx += 1
+        update_fn(f"  Chunk {chunk_idx} ({n_read:,} punti letti)...")
+
+        # Estrai i dati dal buffer (solo i primi n_read elementi)
+        points = np.column_stack([
+            buffers["cartesianX"][:n_read],
+            buffers["cartesianY"][:n_read],
+            buffers["cartesianZ"][:n_read],
+        ])
+
+        # Filtra NaN e punti all'origine
+        mask = ~np.isnan(points).any(axis=1) & ~(np.abs(points) < 1e-10).all(axis=1)
+        points = points[mask]
+        n_total += len(points)
 
         pcd = o3d.geometry.PointCloud()
-        pcd.points = o3d.utility.Vector3dVector(points[start:end])
-        if has_color:
-            pcd.colors = o3d.utility.Vector3dVector(colors[start:end])
+        pcd.points = o3d.utility.Vector3dVector(points)
 
-        c_int = intensity[start:end] if has_intensity else None
+        if has_color:
+            colors = np.column_stack([
+                buffers["colorRed"][:n_read],
+                buffers["colorGreen"][:n_read],
+                buffers["colorBlue"][:n_read],
+            ])[mask]
+            if colors.max() > 1.0:
+                colors = colors / 255.0
+            pcd.colors = o3d.utility.Vector3dVector(colors)
+            del colors
+
+        c_int = buffers["intensity"][:n_read][mask] if has_intensity else None
+        del points
+
         pcd_d, int_d = _downsample_pcd(pcd, c_int, voxel_size)
 
         chunk_points.append(np.asarray(pcd_d.points))
@@ -318,8 +335,9 @@ def _process_scan_chunked(e57, scan_index, voxel_size, chunk_size, report, updat
             chunk_intensity.append(int_d)
         del pcd, pcd_d, c_int, int_d
 
-    del points, colors, intensity
+    reader.close()
 
+    # Merge e secondo pass di deduplicazione
     update_fn("  Merge e deduplicazione...")
     merged = np.vstack(chunk_points)
     del chunk_points
