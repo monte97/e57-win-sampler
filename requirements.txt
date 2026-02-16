@@ -1,0 +1,4 @@
+pye57
+open3d
+numpy
+laspy[laszip]
